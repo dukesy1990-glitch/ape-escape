@@ -1,0 +1,270 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ape Escape VR</title>
+<style>body{margin:0;overflow:hidden;font-family:sans-serif}#info{position:fixed;top:10px;left:10px;color:#000;font-size:18px}</style>
+<script type="importmap">
+{"imports":{"three":"https://unpkg.com/three@0.160.0/build/three.module.js","three/addons/":"https://unpkg.com/three@0.160.0/examples/jsm/"}}
+</script>
+</head>
+<body>
+<div id="info">APE ESCAPE VR: put on your headset and press ENTER VR</div>
+<script type="module">
+import * as THREE from 'three';
+import {VRButton} from 'three/addons/webxr/VRButton.js';
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x87c5eb);
+scene.fog = new THREE.Fog(0x87c5eb, 30, 90);
+const camera = new THREE.PerspectiveCamera(75, innerWidth/innerHeight, 0.05, 200);
+const renderer = new THREE.WebGLRenderer({antialias:true});
+renderer.setSize(innerWidth, innerHeight);
+renderer.xr.enabled = true;
+document.body.appendChild(renderer.domElement);
+document.body.appendChild(VRButton.createButton(renderer));
+scene.add(new THREE.HemisphereLight(0xffffff, 0x334422, 2.5));
+
+const rig = new THREE.Group();
+rig.add(camera);
+scene.add(rig);
+
+const SIZE = 40, UP = new THREE.Vector3(0,1,0);
+function box(w,h,d,color,x,y,z,parent=scene){
+  const m = new THREE.Mesh(new THREE.BoxGeometry(w,h,d), new THREE.MeshLambertMaterial({color}));
+  m.position.set(x,y,z);
+  parent.add(m);
+  return m;
+}
+box(SIZE*2,1,SIZE*2,0x3f8f3f,0,-0.5,0);
+for(const s of [-1,1]){
+  box(SIZE*2,6,1,0x6b4a2b,0,3,s*SIZE);
+  box(1,6,SIZE*2,0x6b4a2b,s*SIZE,3,0);
+}
+const blocks = [];
+function block(x,z,w,h,color){
+  box(w,h,w,color,x,h/2,z);
+  blocks.push({x,z,half:w/2,h});
+}
+for(let i=0;i<8;i++){
+  const a = i/8*Math.PI*2;
+  const x = Math.cos(a)*18, z = Math.sin(a)*18;
+  block(x,z,4,1.2,0x8b5a2b);
+  block(x*1.35,z*1.35,4,2.4,0x777777);
+}
+block(0,-8,5,1.5,0x8b5a2b);
+
+function creature(color, eye){
+  const g = new THREE.Group();
+  box(1,1,0.7,color,0,0.9,0,g);
+  box(0.7,0.6,0.6,color,0,1.7,0,g);
+  for(const s of [-1,1]){
+    box(0.3,1.2,0.3,color,s*0.7,0.8,0,g);
+    box(0.3,0.5,0.3,color,s*0.3,0.25,0,g);
+    box(0.14,0.14,0.05,eye,s*0.17,1.8,0.32,g);
+  }
+  scene.add(g);
+  return g;
+}
+
+function move(o, dx, dz, dt){
+  let hit = false;
+  const r = 0.35;
+  const near = (b,x,z) => Math.abs(x-b.x) < b.half+r && Math.abs(z-b.z) < b.half+r;
+  const blocked = (x,z) => blocks.some(b => o.pos.y < b.h-0.05 && near(b,x,z));
+  const limit = v => Math.max(-SIZE+1, Math.min(SIZE-1, v));
+  if(!blocked(o.pos.x+dx, o.pos.z)) o.pos.x = limit(o.pos.x+dx); else hit = true;
+  if(!blocked(o.pos.x, o.pos.z+dz)) o.pos.z = limit(o.pos.z+dz); else hit = true;
+  o.vy -= 14*dt;
+  const oldY = o.pos.y;
+  o.pos.y += o.vy*dt;
+  let floor = 0;
+  for(const b of blocks) if(near(b,o.pos.x,o.pos.z) && oldY >= b.h-0.05) floor = Math.max(floor,b.h);
+  o.ground = o.pos.y <= floor;
+  if(o.ground){ o.pos.y = floor; o.vy = 0; }
+  return hit;
+}
+
+const canvas = document.createElement('canvas');
+canvas.width = 1024; canvas.height = 256;
+const texture = new THREE.CanvasTexture(canvas);
+const sign = new THREE.Sprite(new THREE.SpriteMaterial({map:texture, depthTest:false}));
+sign.scale.set(1.2,0.3,1);
+sign.position.set(0,0.35,-1.5);
+sign.renderOrder = 10;
+camera.add(sign);
+let shown = '';
+function say(line1, line2){
+  if(shown === line1+line2) return;
+  shown = line1+line2;
+  const c = canvas.getContext('2d');
+  c.clearRect(0,0,1024,256);
+  c.textAlign = 'center';
+  c.fillStyle = 'white'; c.strokeStyle = 'black'; c.lineWidth = 8;
+  c.font = 'bold 60px sans-serif';
+  [line1,line2].forEach((t,i) => { c.strokeText(t,512,100+i*90); c.fillText(t,512,100+i*90); });
+  texture.needsUpdate = true;
+}
+
+const hands = [0,1].map(i => {
+  const grip = renderer.xr.getControllerGrip(i);
+  rig.add(grip);
+  const mesh = box(0.18,0.14,0.22,0x3a2a1a,0,-5,0);
+  return {grip, mesh, last:new THREE.Vector3(), world:new THREE.Vector3(), started:false};
+});
+
+const player = {pos:new THREE.Vector3(), vy:0, ground:true};
+const vel = new THREE.Vector3(), lastHead = new THREE.Vector3();
+let apes = [], monsters = [], score = 0, best = 0, dead = false, safe = 3, time = 0, turned = false, fresh = true;
+
+function randomSpot(){
+  let x, z;
+  do{
+    x = (Math.random()-0.5)*70;
+    z = (Math.random()-0.5)*70;
+  }while(Math.hypot(x-player.pos.x, z-player.pos.z) < 18 || blocks.some(b => Math.abs(x-b.x) < b.half+1 && Math.abs(z-b.z) < b.half+1));
+  return new THREE.Vector3(x,0,z);
+}
+function spawn(list, color, eye, scale){
+  const mesh = creature(color, eye);
+  mesh.scale.setScalar(scale);
+  const c = {mesh, pos:randomSpot(), vy:0, ground:true};
+  mesh.position.copy(c.pos);
+  list.push(c);
+}
+function reset(){
+  [...apes, ...monsters].forEach(c => scene.remove(c.mesh));
+  apes = []; monsters = [];
+  player.pos.set(0,0,0); player.vy = 0; vel.set(0,0,0);
+  score = 0; safe = 4; dead = false;
+  for(let i=0;i<5;i++) spawn(apes, 0x7a4a22, 0xffffff, 1);
+  for(let i=0;i<2;i++) spawn(monsters, 0xaa1111, 0xffff00, 1.4);
+}
+reset();
+renderer.xr.addEventListener('sessionstart', () => { reset(); fresh = true; hands.forEach(h => h.started = false); });
+
+function surface(p){
+  let s = 0;
+  for(const b of blocks) if(Math.abs(p.x-b.x) < b.half && Math.abs(p.z-b.z) < b.half && p.y > b.h-0.5) s = Math.max(s,b.h);
+  return s;
+}
+
+function update(dt){
+  time += dt;
+  const session = renderer.xr.getSession();
+  let stickX = 0, stickY = 0, turn = 0, jump = false, trigger = false;
+  for(const src of session.inputSources){
+    const g = src.gamepad;
+    if(!g) continue;
+    if(g.buttons[0]?.pressed) trigger = true;
+    if(src.handedness === 'left'){ stickX = g.axes[2]||0; stickY = g.axes[3]||0; }
+    else { turn = g.axes[2]||0; if(g.buttons[4]?.pressed) jump = true; }
+  }
+  if(dead){
+    safe -= dt;
+    if(trigger && safe <= 0) reset();
+    return;
+  }
+  safe -= dt;
+
+  if(Math.abs(turn) > 0.7){
+    if(!turned) rig.rotation.y -= Math.sign(turn)*Math.PI/6;
+    turned = true;
+  } else turned = false;
+  const yaw = rig.rotation.y;
+  const head = camera.position;
+  if(fresh){ lastHead.copy(head); fresh = false; }
+  const walk = head.clone().sub(lastHead).applyAxisAngle(UP,yaw);
+  lastHead.copy(head);
+
+  const push = new THREE.Vector3();
+  let touching = 0, lift = 0;
+  for(const h of hands){
+    const local = h.grip.position;
+    const offset = local.clone().sub(head);
+    h.world.copy(offset).multiplyScalar(1.6).applyAxisAngle(UP,yaw);
+    h.world.x += player.pos.x;
+    h.world.y += player.pos.y - 0.4 + head.y;
+    h.world.z += player.pos.z;
+    const top = surface(h.world);
+    const contact = h.grip.visible && h.world.y <= top+0.1;
+    if(contact && h.started){
+      const d = offset.clone().sub(h.last).applyAxisAngle(UP,yaw).multiplyScalar(1.6);
+      push.x -= d.x; push.z -= d.z;
+      lift = Math.max(lift, -d.y/dt);
+      touching++;
+    }
+    h.last.copy(offset);
+    h.started = h.grip.visible;
+    h.mesh.position.copy(h.world);
+    h.mesh.position.y = Math.max(h.world.y, top+0.07);
+    h.mesh.rotation.y = yaw;
+  }
+
+  if(touching){
+    vel.copy(push).divideScalar(touching*dt).clampLength(0,9);
+    if(lift > 0.8) player.vy = Math.max(player.vy, Math.min(7, lift*1.8));
+  } else {
+    vel.multiplyScalar(Math.pow(player.ground ? 0.02 : 0.8, dt));
+  }
+  if(jump && player.ground) player.vy = 7;
+
+  const stick = new THREE.Vector3(stickX,0,stickY);
+  if(stick.length() < 0.2) stick.set(0,0,0);
+  stick.applyAxisAngle(UP, yaw + camera.rotation.y).multiplyScalar(5);
+  move(player, (vel.x+stick.x)*dt + walk.x, (vel.z+stick.z)*dt + walk.z, dt);
+
+  for(let i=0;i<apes.length;i++){
+    const a = apes[i];
+    const dx = a.pos.x-player.pos.x, dz = a.pos.z-player.pos.z, d = Math.hypot(dx,dz);
+    const flee = d < 12;
+    const angle = flee ? Math.atan2(dx,dz) + Math.sin(time*2)*0.8 : time*0.3 + i*2;
+    const v = (flee?3.5:1.5)*dt;
+    if(move(a, Math.sin(angle)*v, Math.cos(angle)*v, dt) && a.ground) a.vy = 8;
+    a.mesh.position.copy(a.pos);
+    a.mesh.rotation.y = angle;
+    const center = a.pos.clone(); center.y += 1.1;
+    if(hands.some(h => h.grip.visible && h.world.distanceTo(center) < 0.9)){
+      score++;
+      a.pos.copy(randomSpot());
+      if(score%5===0) spawn(monsters, 0xaa1111, 0xffff00, 1.4);
+    }
+  }
+
+  for(const m of monsters){
+    const dx = player.pos.x-m.pos.x, dz = player.pos.z-m.pos.z, d = Math.hypot(dx,dz)||1;
+    const v = safe > 0 ? 0 : Math.min(4.5, 2.5+score*0.1)*dt;
+    const hit = move(m, dx/d*v, dz/d*v, dt);
+    if(m.ground && (hit || (player.pos.y > m.pos.y+1 && d < 6))) m.vy = 9;
+    m.mesh.position.copy(m.pos);
+    m.mesh.rotation.y = Math.atan2(dx,dz);
+    if(safe <= 0 && d < 1.1 && Math.abs(m.pos.y-player.pos.y) < 1.6){
+      best = Math.max(best,score);
+      dead = true; safe = 1.5;
+      say('A MONSTER GOT YOU! Tags: '+score+'  Best: '+best, 'Pull the trigger to play again');
+      return;
+    }
+  }
+  say('Tags: '+score+'   Best: '+Math.max(best,score), safe > 0 ? 'Get ready to run!' : '');
+}
+
+addEventListener('resize', () => {
+  camera.aspect = innerWidth/innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+const clock = new THREE.Clock();
+renderer.setAnimationLoop(() => {
+  const dt = Math.max(0.001, Math.min(clock.getDelta(), 0.05));
+  if(renderer.xr.isPresenting){
+    update(dt);
+    const offset = camera.position.clone().applyAxisAngle(UP, rig.rotation.y);
+    rig.position.set(player.pos.x-offset.x, player.pos.y-0.4, player.pos.z-offset.z);
+  }
+  renderer.render(scene, camera);
+});
+</script>
+</body>
+</html>
